@@ -29,6 +29,27 @@ services:
       - "8080:8080"
     depends_on:
       - keycloak_db
+  openldap:
+    image: osixia/openldap:1.5.0
+    environment:
+      LDAP_ORGANISATION: "BionicPRO"
+      LDAP_DOMAIN: "example.com"
+      LDAP_ADMIN_PASSWORD: "admin"
+      LDAP_CONFIG_PASSWORD: "config"
+      LDAP_READONLY_USER: "false"
+      LDAP_RFC2307BIS_SCHEMA: "false"
+      LDAP_BACKEND: "mdb"
+      LDAP_TLS: "false"
+      LDAP_REPLICATION: "false"
+    volumes:
+      - ./ldap/config.ldif:/container/service/slapd/assets/config/bootstrap/ldif/50-bootstrap.ldif
+      - ./ldap-data:/var/lib/ldap
+      - ./ldap-config-data:/etc/ldap/slapd.d
+    command:
+      - --copy-service
+    ports:
+      - "389:389"
+      - "636:636"
   frontend:
     build:
       context: ./frontend
