@@ -1,6 +1,7 @@
 {
   "realm": "reports-realm",
   "enabled": true,
+  "sslRequired": "none",
   "accessTokenLifespan": 120,
   "accessTokenLifespanForImplicitFlow": 120,
   "ssoSessionIdleTimeout": 7200,

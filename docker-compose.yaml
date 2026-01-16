@@ -157,6 +157,43 @@ services:
       - airflow_webserver
     networks:
       - bionicpro-network
+  s3:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_DEFAULT_BUCKETS: reports
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/minio server /data --address ':9001' --console-address ':9999' &
+      sleep 5;
+      mc alias set local http://localhost:9001 minioadmin minioadmin;
+      mc mb -p local/reports || true;
+      mc anonymous set download local/reports;
+      wait
+      "
+    ports:
+      - "9001:9001"
+      - "4444:9999"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - bionicpro-network
+  cdn:
+    image: nginx:stable-alpine3.23
+    volumes:
+      - ./cdn/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8083:80"
+    depends_on:
+      s3:
+        condition: service_healthy
+    networks:
+      - bionicpro-network
   reports:
     build:
       context: ./reports
@@ -164,16 +201,23 @@ services:
     container_name: reports-service
     depends_on:
       olap_db:
-          condition: service_healthy
+        condition: service_healthy
+      s3:
+        condition: service_healthy
     ports:
       - "8000:8000"
     environment:
       APP_PORT: 8000
-      AUTH_RSA_PUBLIC_KEY: "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtZFKjx6GjBdJaRG5iV1n\nsrua7y13Kjr2YULXYWAaEZj8n21CPL7kApcuG+0DrVSfebWn+waikqzhVnw96xSb\nzRhIi4sDJbeNTvlBclic3Nsvz4nVqauy7s8HYctyM2/99P5MhCAGEb2Ly2tbsw+f\nIcSkn5QMFvJx1WYlt0+ajQVbOtYWr+Ebny5qpwBoLN6lztXQITUytuOuq6VJbI7Z\nCe8ADn8l68YtIPN20FltpfTxK0HQGgX/2yYoTfQ2J5JOg044eDrj3s3h1mXg6chK\nXpaLZNbcrBNF9iorfw/US657uhC+1C4rih5QzzCLm+gFWcx3ffTuq+dQo1K/e4Kx\n5QIDAQAB\n-----END PUBLIC KEY-----"
+      AUTH_RSA_PUBLIC_KEY: "-----BEGIN PUBLIC KEY-----\nchangeme\n-----END PUBLIC KEY-----"
+      CDN_BASE_URL: http://localhost:8083
       CLICKHOUSE_URL: olap_db:9000
       CLICKHOUSE_DATABASE: reports_db
       CLICKHOUSE_USERNAME: clickhouse_user
       CLICKHOUSE_PASSWORD: clickhouse_password
+      MINIO_ENDPOINT: s3:9001
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: reports
     networks:
       - bionicpro-network
   frontend:

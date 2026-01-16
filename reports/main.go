@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"crypto/x509"
@@ -17,11 +18,14 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/golang-jwt/jwt/v5"
+
+	minio "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+	"golang.org/x/sync/singleflight"
 )
 
 const userIDCtxKey = "userId"
 
-// Структура для хранения данных отчета
 type UserProsthesisReport struct {
 	UserID             string    `json:"user_id"`
 	ProsthesisID       string    `json:"prosthesis_id"`
@@ -34,6 +38,180 @@ type UserProsthesisReport struct {
 	DataPeriodStart    time.Time `json:"data_period_start"`
 	DataPeriodEnd      time.Time `json:"data_period_end"`
 	CreatedAt          time.Time `json:"created_at"`
+}
+
+var genGroup singleflight.Group
+
+func newMinioClient() (*minio.Client, string, error) {
+	endpoint := os.Getenv("MINIO_ENDPOINT")
+	access := os.Getenv("MINIO_ACCESS_KEY")
+	secret := os.Getenv("MINIO_SECRET_KEY")
+	bucket := os.Getenv("MINIO_BUCKET")
+	secure := os.Getenv("MINIO_SECURE") == "true"
+
+	if endpoint == "" || access == "" || secret == "" || bucket == "" {
+		return nil, "", fmt.Errorf("minio configuration missing")
+	}
+
+	client, err := minio.New(endpoint, &minio.Options{
+		Creds:  credentials.NewStaticV4(access, secret, ""),
+		Secure: secure,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+
+	ctx := context.Background()
+	exists, err := client.BucketExists(ctx, bucket)
+	if err != nil {
+		return client, bucket, err
+	}
+	if !exists {
+		_ = client.MakeBucket(ctx, bucket, minio.MakeBucketOptions{})
+	}
+
+	return client, bucket, nil
+}
+
+func reportsHandler(
+    conn clickhouse.Conn,
+    minioClient *minio.Client,
+    bucket string,
+	cdnPublicURL string,
+) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        ctx := r.Context()
+        userId := ctx.Value(userIDCtxKey).(string)
+
+        if userId == "" {
+            http.Error(w, "userId missing", http.StatusUnauthorized)
+            return
+        }
+
+        // --- 1. определяем период (пример: текущий месяц)
+        now := time.Now().UTC()
+        periodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+        periodEnd := periodStart.AddDate(0, 1, 0).Add(-time.Second)
+
+        startStr := periodStart.Format("20060102")
+        endStr := periodEnd.Format("20060102")
+
+        objectKey := fmt.Sprintf(
+            "reports/%s/period_%s_%s.json",
+            userId,
+            startStr,
+            endStr,
+        )
+
+        // --- 2. CACHE HIT: проверяем S3
+        _, err := minioClient.StatObject(ctx, bucket, objectKey, minio.StatObjectOptions{})
+        if err == nil {
+            // ✅ объект уже есть → сразу отдаём CDN URL
+            cdnURL := fmt.Sprintf(
+                "%s/%s",
+                strings.TrimRight(cdnPublicURL, "/"),
+                objectKey,
+            )
+
+            slog.Info("report cache hit", "user", userId, "key", objectKey)
+
+            w.Header().Set("Content-Type", "application/json")
+            json.NewEncoder(w).Encode(map[string]string{
+                "url": cdnURL,
+                "cached": "true",
+            })
+            return
+        }
+
+        // --- 3. CACHE MISS → идём в ClickHouse
+        slog.Info("report cache miss, generating", "user", userId)
+
+        query := `
+            SELECT
+                user_id,
+                prosthesis_id,
+                report_date,
+                usage_count,
+                total_usage_minutes,
+                avg_battery_level,
+                commands_executed,
+                last_activity,
+                data_period_start,
+                data_period_end,
+                created_at
+            FROM user_prosthesis_reports
+            WHERE user_id = ?
+              AND report_date >= ?
+              AND report_date <= ?
+            ORDER BY report_date DESC
+        `
+
+        rows, err := conn.Query(ctx, query, userId, periodStart, periodEnd)
+        if err != nil {
+            http.Error(w, "db query failed", http.StatusInternalServerError)
+            return
+        }
+        defer rows.Close()
+
+        var reports []UserProsthesisReport
+        for rows.Next() {
+            var r UserProsthesisReport
+            if err := rows.Scan(
+                &r.UserID,
+                &r.ProsthesisID,
+                &r.ReportDate,
+                &r.UsageCount,
+                &r.TotalUsageMinutes,
+                &r.AvgBatteryLevel,
+                &r.CommandsExecuted,
+                &r.LastActivity,
+                &r.DataPeriodStart,
+                &r.DataPeriodEnd,
+                &r.CreatedAt,
+            ); err != nil {
+                http.Error(w, "row scan failed", http.StatusInternalServerError)
+                return
+            }
+            reports = append(reports, r)
+        }
+
+        // --- 4. сериализуем отчёт
+        data, err := json.MarshalIndent(reports, "", "  ")
+        if err != nil {
+            http.Error(w, "json marshal failed", http.StatusInternalServerError)
+            return
+        }
+
+        // --- 5. кладём в S3 (кэш)
+        _, err = minioClient.PutObject(
+            ctx,
+            bucket,
+            objectKey,
+            bytes.NewReader(data),
+            int64(len(data)),
+            minio.PutObjectOptions{
+                ContentType: "application/json",
+                CacheControl: "public, max-age=31536000, immutable",
+            },
+        )
+        if err != nil {
+            http.Error(w, "s3 upload failed", http.StatusInternalServerError)
+            return
+        }
+
+        // --- 6. возвращаем CDN URL
+        cdnURL := fmt.Sprintf(
+            "%s/%s",
+            strings.TrimRight(cdnPublicURL, "/"),
+            objectKey,
+        )
+
+        w.Header().Set("Content-Type", "application/json")
+        json.NewEncoder(w).Encode(map[string]string{
+            "url": cdnURL,
+            "cached": "false",
+        })
+    }
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -51,86 +229,6 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
-}
-
-func reportsHandler(conn clickhouse.Conn) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		userId := r.Context().Value(userIDCtxKey).(string)
-		if userId == "" {
-			http.Error(w, "userId not present", http.StatusInternalServerError)
-			return
-		}
-		slog.InfoContext(r.Context(), "preparing report for user", "userId", userId)
-
-		// SQL запрос для получения данных по userId
-		query := `
-			SELECT
-				user_id,
-				prosthesis_id,
-				report_date,
-				usage_count,
-				total_usage_minutes,
-				avg_battery_level,
-				commands_executed,
-				last_activity,
-				data_period_start,
-				data_period_end,
-				created_at
-			FROM user_prosthesis_reports
-			WHERE user_id = ?
-			ORDER BY report_date DESC
-		`
-
-		// Выполняем запрос к ClickHouse
-		rows, err := conn.Query(r.Context(), query, userId)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Query error: %v", err), http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-
-		// Собираем результаты
-		var reports []UserProsthesisReport
-		for rows.Next() {
-			var report UserProsthesisReport
-			err := rows.Scan(
-				&report.UserID,
-				&report.ProsthesisID,
-				&report.ReportDate,
-				&report.UsageCount,
-				&report.TotalUsageMinutes,
-				&report.AvgBatteryLevel,
-				&report.CommandsExecuted,
-				&report.LastActivity,
-				&report.DataPeriodStart,
-				&report.DataPeriodEnd,
-				&report.CreatedAt,
-			)
-			if err != nil {
-				slog.ErrorContext(r.Context(), "row scan failed", "error", err)
-				http.Error(w, "db query failed", http.StatusInternalServerError)
-				return
-			}
-			reports = append(reports, report)
-		}
-
-		// Проверяем ошибки итерации
-		if err := rows.Err(); err != nil {
-			slog.ErrorContext(r.Context(), "rows contain errors", "error", err)
-			http.Error(w, "db query failed", http.StatusInternalServerError)
-			return
-		}
-
-		// Устанавливаем заголовок Content-Type
-		w.Header().Set("Content-Type", "application/json")
-
-		// Кодируем результат в JSON и отправляем
-		if err := json.NewEncoder(w).Encode(reports); err != nil {
-			slog.ErrorContext(r.Context(), "encoding failed", "error", err)
-			http.Error(w, "", http.StatusInternalServerError)
-			return
-		}
-	}
 }
 
 func authMiddleware(publicKey *rsa.PublicKey, next http.Handler) http.Handler {
@@ -184,7 +282,6 @@ func authMiddleware(publicKey *rsa.PublicKey, next http.Handler) http.Handler {
 }
 
 func parseRSAPublicKey(publicKeyStr string) (*rsa.PublicKey, error) {
-	// Пробуем декодировать как PEM
 	block, _ := pem.Decode([]byte(publicKeyStr))
 	if block != nil {
 		if block.Type != "PUBLIC KEY" && block.Type != "RSA PUBLIC KEY" {
@@ -193,16 +290,13 @@ func parseRSAPublicKey(publicKeyStr string) (*rsa.PublicKey, error) {
 		publicKeyStr = string(block.Bytes)
 	}
 
-	// Пробуем декодировать как base64 (если пришло из JWKS)
 	decoded, err := base64.StdEncoding.DecodeString(publicKeyStr)
 	if err == nil {
 		publicKeyStr = string(decoded)
 	}
 
-	// Парсим публичный ключ
 	pub, err := x509.ParsePKIXPublicKey([]byte(publicKeyStr))
 	if err != nil {
-		// Пробуем другой формат
 		pub, err = x509.ParsePKCS1PublicKey([]byte(publicKeyStr))
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse public key: %v", err)
@@ -218,7 +312,6 @@ func parseRSAPublicKey(publicKeyStr string) (*rsa.PublicKey, error) {
 }
 
 func main() {
-	// Настройка подключения к ClickHouse
 	conn, err := clickhouse.Open(&clickhouse.Options{
 		Addr: []string{os.Getenv("CLICKHOUSE_URL")},
 		Auth: clickhouse.Auth{
@@ -239,7 +332,6 @@ func main() {
 		return
 	}
 
-	// Проверяем соединение
 	ctx := context.Background()
 	if err := conn.Ping(ctx); err != nil {
 		slog.ErrorContext(ctx, "ping to clickhouse failed", "error", err)
@@ -248,10 +340,23 @@ func main() {
 
 	slog.InfoContext(ctx, "clickhouse connection established")
 
-	protectedMux := http.NewServeMux()
-	protectedMux.HandleFunc("GET /reports", reportsHandler(conn))
+	// MinIO client init
+	minioClient, bucket, err := newMinioClient()
+	if err != nil {
+		slog.Error("minio client init failed", "error", err)
+		return
+	}
 
-	// Настраиваем HTTP сервер
+	protectedMux := http.NewServeMux()
+
+	cdnBase := os.Getenv("CDN_BASE_URL")
+	if cdnBase == "" {
+		slog.Error("CDN_BASE_URL env not set")
+		return
+	}
+
+	protectedMux.HandleFunc("/reports", reportsHandler(conn, minioClient, bucket, cdnBase))
+
 	pk, err := parseRSAPublicKey(os.Getenv("AUTH_RSA_PUBLIC_KEY"))
 	if err != nil {
 		slog.Error("parsing public key failed", "error", err)
@@ -267,6 +372,7 @@ func main() {
 	port, err := strconv.Atoi(portEnv)
 	if err != nil {
 		slog.Error("port environment variable converting to integer failed", "error", err)
+		return
 	}
 
 	slog.InfoContext(ctx, "server starting", "port", port)
