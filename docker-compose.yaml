@@ -169,6 +169,7 @@ services:
       - "8000:8000"
     environment:
       APP_PORT: 8000
+      AUTH_RSA_PUBLIC_KEY: "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtZFKjx6GjBdJaRG5iV1n\nsrua7y13Kjr2YULXYWAaEZj8n21CPL7kApcuG+0DrVSfebWn+waikqzhVnw96xSb\nzRhIi4sDJbeNTvlBclic3Nsvz4nVqauy7s8HYctyM2/99P5MhCAGEb2Ly2tbsw+f\nIcSkn5QMFvJx1WYlt0+ajQVbOtYWr+Ebny5qpwBoLN6lztXQITUytuOuq6VJbI7Z\nCe8ADn8l68YtIPN20FltpfTxK0HQGgX/2yYoTfQ2J5JOg044eDrj3s3h1mXg6chK\nXpaLZNbcrBNF9iorfw/US657uhC+1C4rih5QzzCLm+gFWcx3ffTuq+dQo1K/e4Kx\n5QIDAQAB\n-----END PUBLIC KEY-----"
       CLICKHOUSE_URL: olap_db:9000
       CLICKHOUSE_DATABASE: reports_db
       CLICKHOUSE_USERNAME: clickhouse_user

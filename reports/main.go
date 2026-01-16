@@ -2,16 +2,24 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/golang-jwt/jwt/v5"
 )
+
+const userIDCtxKey = "userId"
 
 // Структура для хранения данных отчета
 type UserProsthesisReport struct {
@@ -28,11 +36,28 @@ type UserProsthesisReport struct {
 	CreatedAt          time.Time `json:"created_at"`
 }
 
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Max-Age", "3600")
+
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 func reportsHandler(conn clickhouse.Conn) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		userId := r.URL.Query().Get("userId")
+		userId := r.Context().Value(userIDCtxKey).(string)
 		if userId == "" {
-			http.Error(w, "Missing userId parameter", http.StatusBadRequest)
+			http.Error(w, "userId not present", http.StatusInternalServerError)
 			return
 		}
 		slog.InfoContext(r.Context(), "preparing report for user", "userId", userId)
@@ -108,6 +133,90 @@ func reportsHandler(conn clickhouse.Conn) http.HandlerFunc {
 	}
 }
 
+func authMiddleware(publicKey *rsa.PublicKey, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader := r.Header.Get("Authorization")
+		if authHeader == "" {
+			slog.ErrorContext(r.Context(), "Authorization header not provided")
+			http.Error(w, "Authorization header required", http.StatusUnauthorized)
+			return
+		}
+
+		token, found := strings.CutPrefix(authHeader, "Bearer ")
+		if !found {
+			slog.ErrorContext(r.Context(), "token not found after cutting Bearer")
+			http.Error(w, "token not found in Authorization header", http.StatusUnauthorized)
+			return
+		}
+
+		jwtToken, err := jwt.ParseWithClaims(token, &jwt.MapClaims{}, func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
+				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+			}
+			return publicKey, nil
+		})
+		if err != nil {
+			slog.ErrorContext(r.Context(), "parsing token failed", "error", err)
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+			return
+		}
+		if !jwtToken.Valid {
+			slog.ErrorContext(r.Context(), "token is not valid", "error", err)
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+			return
+		}
+		subject, err := jwtToken.Claims.GetSubject()
+		if err != nil {
+			slog.ErrorContext(r.Context(), "getting subject failed", "error", err)
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+			return
+		}
+		if subject == "" {
+			slog.ErrorContext(r.Context(), "subject not present", "error", err)
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), userIDCtxKey, subject)
+		r = r.WithContext(ctx)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func parseRSAPublicKey(publicKeyStr string) (*rsa.PublicKey, error) {
+	// Пробуем декодировать как PEM
+	block, _ := pem.Decode([]byte(publicKeyStr))
+	if block != nil {
+		if block.Type != "PUBLIC KEY" && block.Type != "RSA PUBLIC KEY" {
+			return nil, fmt.Errorf("invalid PEM block type: %s", block.Type)
+		}
+		publicKeyStr = string(block.Bytes)
+	}
+
+	// Пробуем декодировать как base64 (если пришло из JWKS)
+	decoded, err := base64.StdEncoding.DecodeString(publicKeyStr)
+	if err == nil {
+		publicKeyStr = string(decoded)
+	}
+
+	// Парсим публичный ключ
+	pub, err := x509.ParsePKIXPublicKey([]byte(publicKeyStr))
+	if err != nil {
+		// Пробуем другой формат
+		pub, err = x509.ParsePKCS1PublicKey([]byte(publicKeyStr))
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse public key: %v", err)
+		}
+	}
+
+	rsaPub, ok := pub.(*rsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("not an RSA public key")
+	}
+
+	return rsaPub, nil
+}
+
 func main() {
 	// Настройка подключения к ClickHouse
 	conn, err := clickhouse.Open(&clickhouse.Options{
@@ -139,8 +248,16 @@ func main() {
 
 	slog.InfoContext(ctx, "clickhouse connection established")
 
+	protectedMux := http.NewServeMux()
+	protectedMux.HandleFunc("GET /reports", reportsHandler(conn))
+
 	// Настраиваем HTTP сервер
-	http.HandleFunc("GET /reports", reportsHandler(conn))
+	pk, err := parseRSAPublicKey(os.Getenv("AUTH_RSA_PUBLIC_KEY"))
+	if err != nil {
+		slog.Error("parsing public key failed", "error", err)
+		return
+	}
+	http.Handle("/", corsMiddleware(authMiddleware(pk, protectedMux)))
 
 	portEnv := os.Getenv("APP_PORT")
 	if portEnv == "" {
