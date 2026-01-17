@@ -1,2 +1,8 @@
 /postgres-keycloak-data
 2024__yandex-architecture-sso.code-workspace
+ldap-data/
+ldap-config-data/
+postgres-crm-data/
+postgres-telemetry-data/
+clickhouse-olap-data/
+airflow-db-data/
