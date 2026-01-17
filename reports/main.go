@@ -37,7 +37,6 @@ type UserProsthesisReport struct {
 	LastActivity       time.Time `json:"last_activity"`
 	DataPeriodStart    time.Time `json:"data_period_start"`
 	DataPeriodEnd      time.Time `json:"data_period_end"`
-	CreatedAt          time.Time `json:"created_at"`
 }
 
 var genGroup singleflight.Group
@@ -137,9 +136,8 @@ func reportsHandler(
                 commands_executed,
                 last_activity,
                 data_period_start,
-                data_period_end,
-                created_at
-            FROM user_prosthesis_reports
+                data_period_end
+            FROM mv_user_prosthesis_reports
             WHERE user_id = ?
               AND report_date >= ?
               AND report_date <= ?
@@ -167,7 +165,6 @@ func reportsHandler(
                 &r.LastActivity,
                 &r.DataPeriodStart,
                 &r.DataPeriodEnd,
-                &r.CreatedAt,
             ); err != nil {
                 http.Error(w, "row scan failed", http.StatusInternalServerError)
                 return
